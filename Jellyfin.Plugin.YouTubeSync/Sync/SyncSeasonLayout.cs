@@ -71,7 +71,9 @@ internal static class SyncSeasonLayout
             return video.PlaylistSeasonNumber;
         }
 
-        return video.PublishedUtc?.Year;
+        // Channel uploads are not seasons. Keep everything in one season so Jellyfin shows a single
+        // chronological episode run (oldest = episode 1) instead of grouping uploads by year.
+        return 1;
     }
 
     public static string GetSeasonFolderName(VideoMetadata video, SourceDefinition source)
@@ -91,7 +93,7 @@ internal static class SyncSeasonLayout
             return $"Season {playlistSeasonNumber:00}";
         }
 
-        return video.PublishedUtc is DateTime date ? $"Season {date.Year}" : string.Empty;
+        return "Season 01";
     }
 
     public static string BuildVideoFolderName(string title, string videoId)
