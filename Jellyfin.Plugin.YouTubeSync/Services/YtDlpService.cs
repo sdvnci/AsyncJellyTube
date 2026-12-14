@@ -131,9 +131,75 @@ public class YtDlpService
 
     /// <summary>
     /// Returns the input URLs used by the managed transcoding pipeline.
-    /// Prefers separate AVC video and AAC audio inputs up to 1080p.
+    /// Prefers YouTube's own HLS manifests; their plain https adaptive URLs are regularly refused with
+    /// HTTP 403 for servers behind VPN or datacenter exits, while the HLS streams keep working.
+    /// Falls back to the direct https adaptive formats when no HLS is offered.
     /// </summary>
     public async Task<ManagedPlaybackInput?> GetManagedPlaybackInputAsync(string videoId, CancellationToken cancellationToken)
+    {
+        var hlsInput = await GetManagedPlaybackInputFromHlsAsync(videoId, cancellationToken).ConfigureAwait(false);
+        if (hlsInput is not null)
+        {
+            return hlsInput;
+        }
+
+        return await GetManagedPlaybackInputFromHttpsAsync(videoId, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<ManagedPlaybackInput?> GetManagedPlaybackInputFromHlsAsync(string videoId, CancellationToken cancellationToken)
+    {
+        var url = $"https://www.youtube.com/watch?v={videoId}";
+        var node = await RunYtDlpJsonAsync(
+                new[] { "-J", "--no-playlist", "--extractor-args", "youtube:player_client=default,web_safari", url },
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (node?["formats"] is not JsonArray formats)
+        {
+            return null;
+        }
+
+        var hls = formats.OfType<JsonObject>()
+            .Where(f => GetString(f, "protocol").Contains("m3u8", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(GetString(f, "url")))
+            .ToList();
+        var video = PickHlsVideo(hls, HlsMaxHeight, AudioLanguage);
+        if (video is null)
+        {
+            return null;
+        }
+
+        var videoAudioCodec = GetString(video, "acodec");
+        var videoHasAudio = !string.IsNullOrEmpty(videoAudioCodec) && videoAudioCodec != "none";
+        var audio = videoHasAudio
+            ? null
+            : PickAudioTrack(hls.Where(f => GetString(f, "vcodec") == "none" && GetString(f, "acodec") != "none"), AudioLanguage);
+        if (!videoHasAudio && audio is null)
+        {
+            return null;
+        }
+
+        var videoUrl = GetString(video, "url");
+        if (string.IsNullOrWhiteSpace(videoUrl))
+        {
+            return null;
+        }
+
+        _logger.LogInformation(
+            "Resolved managed playback input for {VideoId}: HLS {Height}p ({Audio})",
+            videoId,
+            GetPositiveInt(video["height"]) ?? 0,
+            audio is null ? "muxed audio" : "separate audio");
+
+        return audio is null
+            ? new ManagedPlaybackInput(videoUrl, null, GetHttpHeaders(video))
+            : new ManagedPlaybackInput(videoUrl, GetString(audio, "url"), GetHttpHeaders(video), GetHttpHeaders(audio));
+    }
+
+    /// <summary>
+    /// Returns the input URLs used by the managed transcoding pipeline: separate AVC video and AAC audio
+    /// formats up to 1080p, straight from YouTube's https adaptive streams.
+    /// </summary>
+    private async Task<ManagedPlaybackInput?> GetManagedPlaybackInputFromHttpsAsync(string videoId, CancellationToken cancellationToken)
     {
         var url = $"https://www.youtube.com/watch?v={videoId}";
         var node = await RunYtDlpJsonAsync(
