@@ -416,6 +416,195 @@ public class YouTubeSyncController : ControllerBase
     }
 
     /// <summary>
+    /// Service worker for the offline downloads page: precaches the page shell so opening
+    /// /YouTubeSync/offline without a network still shows the videos saved in the browser (OPFS).
+    /// </summary>
+    [HttpGet("sw.js")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public IActionResult GetOfflineServiceWorker()
+    {
+        Response.Headers["Service-Worker-Allowed"] = "/YouTubeSync/offline";
+        Response.Headers.CacheControl = "no-cache";
+        return Content(OfflineServiceWorkerJs, "application/javascript");
+    }
+
+    /// <summary>
+    /// The offline downloads page: lists videos stored in this browser (OPFS) and plays them, with no
+    /// network access. Cached by the plugin's service worker for use when the server is unreachable.
+    /// </summary>
+    [HttpGet("offline")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public IActionResult GetOfflinePage()
+    {
+        Response.Headers.CacheControl = "no-cache";
+        return Content(OfflinePageHtml, "text/html; charset=utf-8");
+    }
+
+    private const string OfflineServiceWorkerJs = """
+const CACHE = 'yt-offline-shell-v1';
+const SHELL = '/YouTubeSync/offline';
+self.addEventListener('install', function (event) {
+  event.waitUntil(
+    caches.open(CACHE)
+      .then(function (cache) { return cache.add(new Request(SHELL, { cache: 'reload' })); })
+      .then(function () { return self.skipWaiting(); })
+  );
+});
+self.addEventListener('activate', function (event) {
+  event.waitUntil(self.clients.claim());
+});
+self.addEventListener('fetch', function (event) {
+  if (event.request.mode !== 'navigate') return;
+  const url = new URL(event.request.url);
+  if (!url.pathname.startsWith('/YouTubeSync/offline')) return;
+  event.respondWith(
+    fetch(event.request)
+      .then(function (response) {
+        if (response && response.ok) {
+          const copy = response.clone();
+          caches.open(CACHE).then(function (cache) { cache.put(SHELL, copy); });
+          return response;
+        }
+        throw new Error('bad status ' + (response ? response.status : 0));
+      })
+      .catch(function () {
+        return caches.open(CACHE).then(function (cache) { return cache.match(SHELL); }).then(function (cached) {
+          return cached || new Response(
+            '<!doctype html><meta name="viewport" content="width=device-width"><body style="background:#111;color:#fff;font-family:sans-serif;padding:24px"><h2>Offline</h2><p>Open this page once while online so it is available offline.</p></body>',
+            { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+        });
+      })
+  );
+});
+""";
+
+    private const string OfflinePageHtml = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>On this device</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0f0f0f; color: #fff; font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px 24px 10px; }
+  header h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  header p { margin: 4px 0 0; font-size: 13px; color: rgba(255,255,255,.55); }
+  .links { display: flex; gap: 8px; }
+  .links a, .links button { appearance: none; border: 0; background: rgba(255,255,255,.12); color: #fff; border-radius: 8px; padding: 8px 14px; font: inherit; font-size: 13px; font-weight: 600; text-decoration: none; cursor: pointer; }
+  .list { max-width: 860px; margin: 0 auto; padding: 10px 16px 40px; }
+  .row { display: flex; align-items: center; gap: 14px; padding: 10px; border-radius: 12px; }
+  .row + .row { border-top: 1px solid rgba(255,255,255,.07); border-radius: 0; }
+  .thumb { width: 140px; height: 79px; flex: 0 0 auto; border-radius: 8px; background: rgba(255,255,255,.08) center/cover no-repeat; cursor: pointer; }
+  .info { flex: 1 1 auto; min-width: 0; cursor: pointer; }
+  .name { font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { margin-top: 4px; font-size: 12.5px; color: rgba(255,255,255,.55); }
+  .btns { display: flex; gap: 8px; flex: 0 0 auto; }
+  .btn { appearance: none; border: 0; cursor: pointer; background: rgba(255,255,255,.12); color: #fff; border-radius: 8px; padding: 8px 14px; font: inherit; font-size: 13px; font-weight: 600; }
+  .btn:hover { background: rgba(255,255,255,.22); }
+  .del:hover { background: rgba(220,60,60,.85); }
+  .empty { padding: 30px 8px; color: rgba(255,255,255,.6); font-size: 14px; }
+  .player { position: fixed; inset: 0; z-index: 10; background: rgba(0,0,0,.96); display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 20px; }
+  .player-top { position: fixed; top: 0; left: 0; right: 0; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 18px; }
+  .player-title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .player video { max-width: 94vw; max-height: 84vh; width: auto; height: auto; background: #000; border-radius: 10px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>On this device</h1>
+    <p id="sub">Loading…</p>
+  </div>
+  <div class="links">
+    <a href="/web/">Jellyfin</a>
+    <button type="button" id="reload">Try again</button>
+  </div>
+</header>
+<div class="list" id="list"></div>
+<script>
+(function () {
+  var listEl = document.getElementById('list');
+  var subEl = document.getElementById('sub');
+  function mb(b) { return (b / 1048576).toFixed(1) + ' MB'; }
+  function dir() { return navigator.storage.getDirectory().then(function (r) { return r.getDirectoryHandle('yt-offline', { create: true }); }); }
+  function listSaved() {
+    return dir().then(function (d) {
+      var out = []; var it = d.values();
+      function step() {
+        return it.next().then(function (r) {
+          if (r.done) return out.sort(function (a, b) { return (b.savedAt || 0) - (a.savedAt || 0); });
+          var h = r.value;
+          if (h && h.kind === 'file' && /\.json$/.test(h.name)) {
+            return d.getFileHandle(h.name).then(function (x) { return x.getFile(); }).then(function (f) { return f.text(); }).then(function (t) {
+              var m = JSON.parse(t); if (m && m.videoId) out.push(m);
+            }).catch(function () {}).then(step);
+          }
+          return step();
+        });
+      }
+      return step();
+    });
+  }
+  function openPlayer(meta, file) {
+    var url = URL.createObjectURL(file);
+    var wrap = document.createElement('div'); wrap.className = 'player';
+    var top = document.createElement('div'); top.className = 'player-top';
+    var title = document.createElement('div'); title.className = 'player-title'; title.textContent = meta.title || meta.videoId; top.appendChild(title);
+    var close = document.createElement('button'); close.type = 'button'; close.className = 'btn'; close.textContent = 'Close'; top.appendChild(close);
+    var video = document.createElement('video'); video.controls = true; video.autoplay = true; video.src = url;
+    wrap.appendChild(top); wrap.appendChild(video);
+    close.onclick = function () { try { video.pause(); } catch (e) {} URL.revokeObjectURL(url); wrap.remove(); };
+    document.body.appendChild(wrap);
+  }
+  function play(meta) {
+    dir().then(function (d) { return d.getFileHandle(meta.videoId + '.mp4'); }).then(function (h) { return h.getFile(); })
+      .then(function (f) { openPlayer(meta, f); })
+      .catch(function (e) { alert('Could not open video: ' + e.message); });
+  }
+  function remove(meta) {
+    dir().then(function (d) {
+      return Promise.all(['mp4', 'thumb', 'json'].map(function (ext) { return d.removeEntry(meta.videoId + '.' + ext).catch(function () {}); }));
+    }).then(render).catch(function () {});
+  }
+  function render() {
+    listEl.textContent = '';
+    listSaved().then(function (items) {
+      subEl.textContent = items.length ? (items.length + ' video' + (items.length > 1 ? 's' : '') + ' saved in this browser — plays without a connection') : 'No videos saved in this browser yet.';
+      if (!items.length) {
+        var e = document.createElement('div'); e.className = 'empty';
+        e.textContent = 'Use Download on a video while connected, and it will be saved here for offline viewing.';
+        listEl.appendChild(e); return;
+      }
+      items.forEach(function (meta) {
+        var row = document.createElement('div'); row.className = 'row';
+        var thumb = document.createElement('div'); thumb.className = 'thumb'; thumb.onclick = function () { play(meta); }; row.appendChild(thumb);
+        dir().then(function (d) { return d.getFileHandle(meta.videoId + '.thumb'); }).then(function (h) { return h.getFile(); }).then(function (f) {
+          thumb.style.backgroundImage = 'url("' + URL.createObjectURL(f) + '")';
+        }).catch(function () {});
+        var info = document.createElement('div'); info.className = 'info'; info.onclick = function () { play(meta); };
+        var nm = document.createElement('div'); nm.className = 'name'; nm.textContent = meta.title || meta.videoId; info.appendChild(nm);
+        var sub = document.createElement('div'); sub.className = 'sub'; sub.textContent = (meta.size ? mb(meta.size) : '') + (meta.savedAt ? (' · ' + new Date(meta.savedAt).toLocaleDateString()) : ''); info.appendChild(sub);
+        row.appendChild(info);
+        var btns = document.createElement('div'); btns.className = 'btns';
+        var p = document.createElement('button'); p.type = 'button'; p.className = 'btn'; p.textContent = 'Play'; p.onclick = function () { play(meta); }; btns.appendChild(p);
+        var del = document.createElement('button'); del.type = 'button'; del.className = 'btn del'; del.textContent = 'Delete'; del.onclick = function () { remove(meta); }; btns.appendChild(del);
+        row.appendChild(btns);
+        listEl.appendChild(row);
+      });
+    }).catch(function (e) { subEl.textContent = 'Storage unavailable: ' + e.message; });
+  }
+  document.getElementById('reload').onclick = function () { location.reload(); };
+  render();
+})();
+</script>
+</body>
+</html>
+""";
+
+    /// <summary>
     /// Fetches metadata (title, description, thumbnail URL, type) for a YouTube channel or playlist URL.
     /// Called by the admin configuration UI to auto-populate source details.
     /// </summary>
