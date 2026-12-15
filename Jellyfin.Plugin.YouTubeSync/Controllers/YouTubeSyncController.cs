@@ -77,6 +77,48 @@ public class YouTubeSyncController : ControllerBase
 
         _logger.LogInformation("Resolve request for video {VideoId}", videoId);
 
+        // A prepared (downloaded) copy on the server plays straight from disk - instant and seekable,
+        // without asking YouTube again.
+        var cached = _downloadService.GetReadyFile(videoId);
+        if (cached is not null)
+        {
+            _logger.LogInformation("Serving cached download for video {VideoId}", videoId);
+            return PhysicalFile(cached, "video/mp4", enableRangeProcessing: true);
+        }
+
+        return await ResolveStreamAsync(videoId, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Playback target for saved downloads. Serves the prepared MP4 when it is still cached; otherwise falls
+    /// back to the normal YouTube stream (e.g. after the download cache expired).
+    /// </summary>
+    /// <param name="videoId">The YouTube video ID.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The cached MP4 file, or the usual resolve redirect.</returns>
+    [HttpGet("play/{videoId}")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> PlayDownloaded(string videoId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(videoId) || videoId.Length > 32 || !videoId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+        {
+            return BadRequest("Invalid video ID.");
+        }
+
+        var cached = _downloadService.GetReadyFile(videoId);
+        if (cached is not null)
+        {
+            _logger.LogInformation("Playback of saved video {VideoId} from the local copy", videoId);
+            return PhysicalFile(cached, "video/mp4", enableRangeProcessing: true);
+        }
+
+        _logger.LogInformation("Saved video {VideoId} has no local copy; streaming from YouTube", videoId);
+        return await ResolveStreamAsync(videoId, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IActionResult> ResolveStreamAsync(string videoId, CancellationToken cancellationToken)
+    {
         // Preferred: YouTube's own HLS playlists. They are complete and seekable, so a player (or Jellyfin's
         // ffmpeg) can start anywhere in the video at once, which pseudo-TV apps rely on when tuning in mid-way.
         // No local transcoding is needed. The managed session below always starts from 0:00.

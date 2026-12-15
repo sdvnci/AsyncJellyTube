@@ -119,7 +119,7 @@ public sealed class DownloadService : IDisposable
             var changed = false;
 
             var strmPath = Path.Combine(directory, baseName + ".strm");
-            var resolverUrl = $"{config.JellyfinBaseUrl.TrimEnd('/')}/YouTubeSync/resolve/{metadata.VideoId}";
+            var resolverUrl = $"{config.JellyfinBaseUrl.TrimEnd('/')}/YouTubeSync/play/{metadata.VideoId}";
             changed |= await WriteTextIfChangedAsync(strmPath, resolverUrl, cancellationToken).ConfigureAwait(false);
 
             var posterBase = baseName + "-poster";
