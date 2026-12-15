@@ -337,6 +337,7 @@ public sealed class DownloadService : IDisposable
                 job.State = "failed";
                 job.Error = "No downloadable format available for this video.";
                 _logger.LogWarning("Download preparation failed for {VideoId}: no input URLs.", job.VideoId);
+                CleanupFailedDownload(job);
                 return;
             }
 
@@ -367,6 +368,7 @@ public sealed class DownloadService : IDisposable
                 job.Error = ex.Message;
                 _logger.LogWarning(ex, "Failed to run ffmpeg for download {VideoId}", job.VideoId);
                 process.Dispose();
+                CleanupFailedDownload(job);
                 return;
             }
 
@@ -380,7 +382,7 @@ public sealed class DownloadService : IDisposable
                     job.VideoId,
                     process.ExitCode,
                     stderr.ToString().Trim());
-                TryDelete(job.TempPath);
+                CleanupFailedDownload(job);
                 process.Dispose();
                 return;
             }
@@ -410,10 +412,57 @@ public sealed class DownloadService : IDisposable
             job.State = "failed";
             job.Error = ex.Message;
             _logger.LogWarning(ex, "Download preparation for {VideoId} failed", job.VideoId);
+            CleanupFailedDownload(job);
         }
         finally
         {
             _prepareGate.Release();
+        }
+    }
+
+    /// <summary>Removes partial cache files and the downloads-library entry for a failed download.</summary>
+    private void CleanupFailedDownload(DownloadJob job)
+    {
+        TryDelete(job.TempPath);
+        TryDelete(job.FinalPath);
+        TryDelete(Path.Combine(_cacheDirectory, job.VideoId + ".title"));
+
+        try
+        {
+            var config = Plugin.Instance?.Configuration;
+            var directory = config is null ? string.Empty : GetDownloadsDirectory(config);
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            {
+                return;
+            }
+
+            var removedAny = false;
+            foreach (var strm in Directory.EnumerateFiles(directory, "*.strm")
+                         .Where(f => Path.GetFileName(f).EndsWith($"[{job.VideoId}].strm", StringComparison.OrdinalIgnoreCase))
+                         .ToList())
+            {
+                var baseName = Path.GetFileNameWithoutExtension(strm);
+                TryDelete(strm);
+                TryDelete(Path.Combine(directory, baseName + ".nfo"));
+                foreach (var poster in Directory.EnumerateFiles(directory, baseName + "-poster.*").ToList())
+                {
+                    TryDelete(poster);
+                }
+
+                removedAny = true;
+            }
+
+            if (removedAny)
+            {
+                _libraryManager.QueueLibraryScan();
+                _logger.LogInformation("Removed failed download {VideoId} from the downloads library", job.VideoId);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
         }
     }
 
