@@ -12,7 +12,8 @@ public sealed record ManagedPlaybackInput(
     string VideoUrl,
     string? AudioUrl,
     IReadOnlyDictionary<string, string>? VideoHeaders = null,
-    IReadOnlyDictionary<string, string>? AudioHeaders = null)
+    IReadOnlyDictionary<string, string>? AudioHeaders = null,
+    bool IsHls = false)
 {
     /// <summary>Gets a value indicating whether the input uses separate audio and video URLs.</summary>
     public bool HasSeparateAudio => !string.IsNullOrWhiteSpace(AudioUrl);

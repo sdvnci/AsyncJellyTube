@@ -274,7 +274,10 @@ public sealed class ManagedTranscodeService : IDisposable
         psi.ArgumentList.Add("1G");
 
         var hardwareMode = NormalizeHardwareMode(config.ManagedTranscodeHardwareMode);
-        var useVaapiDecode = hardwareMode == ManagedTranscodeHardwareModes.Qsv;
+        // YouTube's HLS is already H.264 + AAC up to 1080p, so the managed session only has to remux it
+        // into segments; re-encoding here just fed a second transcode downstream.
+        var streamCopy = hardwareMode == ManagedTranscodeHardwareModes.Qsv && input.IsHls;
+        var useVaapiDecode = hardwareMode == ManagedTranscodeHardwareModes.Qsv && !streamCopy;
         if (useVaapiDecode)
         {
             // Decode on the Intel GPU and hand frames to QSV for encoding; software decode of 1080p
@@ -314,16 +317,27 @@ public sealed class ManagedTranscodeService : IDisposable
         psi.ArgumentList.Add("-max_muxing_queue_size");
         psi.ArgumentList.Add("4096");
 
-        AddVideoEncoderArguments(psi, hardwareMode, useVaapiDecode);
+        if (streamCopy)
+        {
+            psi.ArgumentList.Add("-c:v");
+            psi.ArgumentList.Add("copy");
+            psi.ArgumentList.Add("-c:a");
+            psi.ArgumentList.Add("copy");
+        }
+        else
+        {
+            AddVideoEncoderArguments(psi, hardwareMode, useVaapiDecode);
 
-        psi.ArgumentList.Add("-c:a");
-        psi.ArgumentList.Add("aac");
-        psi.ArgumentList.Add("-ac");
-        psi.ArgumentList.Add("2");
-        psi.ArgumentList.Add("-b:a");
-        psi.ArgumentList.Add("192k");
-        psi.ArgumentList.Add("-ar");
-        psi.ArgumentList.Add("48000");
+            psi.ArgumentList.Add("-c:a");
+            psi.ArgumentList.Add("aac");
+            psi.ArgumentList.Add("-ac");
+            psi.ArgumentList.Add("2");
+            psi.ArgumentList.Add("-b:a");
+            psi.ArgumentList.Add("192k");
+            psi.ArgumentList.Add("-ar");
+            psi.ArgumentList.Add("48000");
+        }
+
         psi.ArgumentList.Add("-f");
         psi.ArgumentList.Add("hls");
         psi.ArgumentList.Add("-hls_time");

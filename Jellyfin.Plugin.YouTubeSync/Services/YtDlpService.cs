@@ -264,8 +264,8 @@ public class YtDlpService
             audio is null ? "muxed audio" : "separate audio");
 
         return audio is null
-            ? new ManagedPlaybackInput(videoUrl, null, GetHttpHeaders(video))
-            : new ManagedPlaybackInput(videoUrl, GetString(audio, "url"), GetHttpHeaders(video), GetHttpHeaders(audio));
+            ? new ManagedPlaybackInput(videoUrl, null, GetHttpHeaders(video), IsHls: true)
+            : new ManagedPlaybackInput(videoUrl, GetString(audio, "url"), GetHttpHeaders(video), GetHttpHeaders(audio), IsHls: true);
     }
 
     /// <summary>
