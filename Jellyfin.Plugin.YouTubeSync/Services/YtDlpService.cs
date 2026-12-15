@@ -146,6 +146,21 @@ public class YtDlpService
         return await GetManagedPlaybackInputFromHttpsAsync(videoId, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Returns the input URLs used to build a downloadable MP4: the HTTPS AVC/AAC streams when available
+    /// (ready to copy straight into an MP4 container), falling back to YouTube's HLS streams.
+    /// </summary>
+    public async Task<ManagedPlaybackInput?> GetDownloadInputAsync(string videoId, CancellationToken cancellationToken)
+    {
+        var https = await GetManagedPlaybackInputFromHttpsAsync(videoId, cancellationToken).ConfigureAwait(false);
+        if (https is not null)
+        {
+            return https;
+        }
+
+        return await GetManagedPlaybackInputFromHlsAsync(videoId, cancellationToken).ConfigureAwait(false);
+    }
+
     private async Task<ManagedPlaybackInput?> GetManagedPlaybackInputFromHlsAsync(string videoId, CancellationToken cancellationToken)
     {
         var url = $"https://www.youtube.com/watch?v={videoId}";

@@ -54,6 +54,13 @@ public class PluginConfiguration : BasePluginConfiguration
     public string LibraryBasePath { get; set; } = "/media/youtube";
 
     /// <summary>
+    /// Gets or sets the directory of the library that holds videos saved with the Download button.
+    /// Entries are written flat (one .strm/.nfo/poster set per video, directly in this folder).
+    /// Blank means the folder <c>youtube_saved</c> next to <see cref="LibraryBasePath"/>.
+    /// </summary>
+    public string DownloadsLibraryPath { get; set; } = string.Empty;
+
+    /// <summary>
     /// Gets or sets the externally accessible base URL of this Jellyfin instance.
     /// Used to build resolver URLs written into .strm files.
     /// For remote clients this must be the public URL (e.g. https://jellyfin.example.com).

@@ -77,6 +77,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<ManagedTranscodeService>();
         serviceCollection.AddSingleton<HlsPlaybackService>();
         serviceCollection.AddSingleton<ResolveService>();
+        serviceCollection.AddSingleton<DownloadService>();
         serviceCollection.AddSingleton<SyncService>();
         serviceCollection.AddSingleton<IScheduledTask, SyncTask>();
         serviceCollection.AddTransient<IStartupFilter, SubtitleBurnInStartupFilter>();

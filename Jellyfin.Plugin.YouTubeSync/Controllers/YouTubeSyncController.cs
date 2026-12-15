@@ -1,7 +1,9 @@
 using System;
-using System.Net.Mime;
 using System.IO;
 using System.Linq;
+using System.Net.Mime;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.YouTubeSync.Metadata;
@@ -35,6 +37,7 @@ public class YouTubeSyncController : ControllerBase
     private readonly ManagedTranscodeService _managedTranscodeService;
     private readonly HlsPlaybackService _hlsPlaybackService;
     private readonly YtDlpService _ytDlpService;
+    private readonly DownloadService _downloadService;
     private readonly ILogger<YouTubeSyncController> _logger;
 
     /// <summary>Initializes a new instance of the <see cref="YouTubeSyncController"/> class.</summary>
@@ -43,12 +46,14 @@ public class YouTubeSyncController : ControllerBase
         ManagedTranscodeService managedTranscodeService,
         HlsPlaybackService hlsPlaybackService,
         YtDlpService ytDlpService,
+        DownloadService downloadService,
         ILogger<YouTubeSyncController> logger)
     {
         _resolveService = resolveService;
         _managedTranscodeService = managedTranscodeService;
         _hlsPlaybackService = hlsPlaybackService;
         _ytDlpService = ytDlpService;
+        _downloadService = downloadService;
         _logger = logger;
     }
 
@@ -157,6 +162,213 @@ public class YouTubeSyncController : ControllerBase
         }
 
         return PhysicalFile(filePath, contentType, enableRangeProcessing: false);
+    }
+
+    /// <summary>
+    /// Issues a short-lived signed URL for downloading a video. Called by the Download button with the
+    /// user's normal authentication; the browser then fetches the returned link directly as an attachment.
+    /// </summary>
+    /// <param name="videoId">The YouTube video ID.</param>
+    /// <returns>The expiry and signature to append to the download URL.</returns>
+    [HttpGet("download-link/{videoId}")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public IActionResult GetDownloadLink(string videoId)
+    {
+        if (string.IsNullOrWhiteSpace(videoId) || videoId.Length > 32 || !videoId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+        {
+            return BadRequest("Invalid video ID.");
+        }
+
+        var exp = DateTimeOffset.UtcNow.AddMinutes(15).ToUnixTimeSeconds();
+        return Ok(new { exp, sig = SignDownload(videoId, exp) });
+    }
+
+    private static readonly byte[] DownloadSigningKey = RandomNumberGenerator.GetBytes(32);
+
+    private static string SignDownload(string videoId, long exp)
+    {
+        using var hmac = new HMACSHA256(DownloadSigningKey);
+        return Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes($"download\n{videoId}\n{exp}"))).ToLowerInvariant();
+    }
+
+    private static bool IsValidDownloadSignature(string videoId, HttpRequest req)
+    {
+        if (!long.TryParse(req.Query["exp"].ToString(), out var exp) || DateTimeOffset.UtcNow.ToUnixTimeSeconds() > exp)
+        {
+            return false;
+        }
+
+        var expected = Encoding.ASCII.GetBytes(SignDownload(videoId, exp));
+        var actual = Encoding.ASCII.GetBytes(req.Query["sig"].ToString().ToLowerInvariant());
+        return expected.Length == actual.Length && CryptographicOperations.FixedTimeEquals(expected, actual);
+    }
+
+    /// <summary>
+    /// Streams a video as a single downloadable MP4 attachment (video and audio remuxed, no re-encode)
+    /// and registers it as a flat entry in the saved-downloads library. Used by the Download button
+    /// on the YouTube video wall; accepts the user's token in the Authorization header or a signed
+    /// short-lived URL from <see cref="GetDownloadLink"/> (browsers cannot send headers on a plain download).
+    /// </summary>
+    /// <param name="videoId">The YouTube video ID.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>An empty result once the stream is written; errors are returned before streaming starts.</returns>
+    [HttpGet("download/{videoId}")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public async Task<IActionResult> DownloadVideo(string videoId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(videoId) || videoId.Length > 32 || !videoId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+        {
+            return BadRequest("Invalid video ID.");
+        }
+
+        if (User.Identity?.IsAuthenticated != true && !IsValidDownloadSignature(videoId, Request))
+        {
+            return Unauthorized();
+        }
+
+        _logger.LogInformation("Download request for video {VideoId}", videoId);
+
+        VideoMetadata? metadata = null;
+        try
+        {
+            metadata = await _ytDlpService.GetVideoMetadataAsync(videoId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not fetch metadata for download {VideoId}", videoId);
+        }
+
+        metadata ??= new VideoMetadata { VideoId = videoId, Title = videoId };
+        if (string.IsNullOrWhiteSpace(metadata.Title))
+        {
+            metadata.Title = videoId;
+        }
+
+        await _downloadService.RegisterSavedVideoAsync(metadata, cancellationToken).ConfigureAwait(false);
+
+        var input = await _ytDlpService.GetDownloadInputAsync(videoId, cancellationToken).ConfigureAwait(false);
+        if (input is null)
+        {
+            _logger.LogWarning("Download unavailable for {VideoId}: no yt-dlp input URLs.", videoId);
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, "No downloadable format available for this video.");
+        }
+
+        var headerValue = BuildContentDisposition(metadata.Title, videoId);
+        var process = _downloadService.CreateDownloadProcess(input);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, HttpContext.RequestAborted);
+        var token = linkedCts.Token;
+
+        try
+        {
+            process.Start();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to start ffmpeg for download {VideoId}", videoId);
+            process.Dispose();
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, "Could not start the download stream.");
+        }
+
+        var stderrTask = Task.Run(async () =>
+        {
+            try
+            {
+                string? line;
+                while ((line = await process.StandardError.ReadLineAsync(token).ConfigureAwait(false)) is not null)
+                {
+                    if (!string.IsNullOrWhiteSpace(line))
+                    {
+                        _logger.LogDebug("ffmpeg download {VideoId}: {Line}", videoId, line);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        });
+
+        try
+        {
+            var buffer = new byte[1 << 20];
+            var first = await process.StandardOutput.BaseStream.ReadAsync(buffer.AsMemory(0, buffer.Length), token).ConfigureAwait(false);
+            if (first == 0)
+            {
+                await stderrTask.ConfigureAwait(false);
+                _logger.LogWarning("Download stream for {VideoId} produced no data (ffmpeg exit code {ExitCode}).", videoId, process.HasExited ? process.ExitCode : -1);
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, "The video stream could not be started.");
+            }
+
+            Response.StatusCode = StatusCodes.Status200OK;
+            Response.ContentType = "video/mp4";
+            Response.Headers.ContentDisposition = headerValue;
+            Response.Headers.CacheControl = "no-store";
+            Response.Headers.XContentTypeOptions = "nosniff";
+
+            await Response.Body.WriteAsync(buffer.AsMemory(0, first), token).ConfigureAwait(false);
+            var read = first;
+            while (read > 0)
+            {
+                read = await process.StandardOutput.BaseStream.ReadAsync(buffer.AsMemory(0, buffer.Length), token).ConfigureAwait(false);
+                if (read > 0)
+                {
+                    await Response.Body.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                }
+            }
+
+            await Response.Body.FlushAsync(token).ConfigureAwait(false);
+            _logger.LogInformation("Download of {VideoId} streamed to the client", videoId);
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogInformation("Download of {VideoId} was cancelled by the client", videoId);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException)
+        {
+            _logger.LogWarning(ex, "Download stream for {VideoId} ended with an error", videoId);
+        }
+        finally
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch (InvalidOperationException)
+            {
+            }
+            catch (NotSupportedException)
+            {
+            }
+
+            process.Dispose();
+        }
+
+        return new EmptyResult();
+    }
+
+    private static string BuildContentDisposition(string title, string videoId)
+    {
+        var clean = new string(title.Select(c => c is < ' ' or '/' or '\\' or '"' or ':' or '*' or '?' or '<' or '>' or '|' ? '_' : c).ToArray()).Trim();
+        if (clean.Length > 120)
+        {
+            clean = clean[..120].Trim();
+        }
+
+        var ascii = new string(clean.Where(c => c is >= ' ' and <= '~').ToArray()).Trim();
+        if (ascii.Length == 0)
+        {
+            ascii = "video";
+        }
+
+        var fileName = $"{(string.IsNullOrEmpty(clean) ? videoId : clean)} [{videoId}].mp4";
+        return $"attachment; filename=\"{ascii} [{videoId}].mp4\"; filename*=UTF-8''{Uri.EscapeDataString(fileName)}";
     }
 
     /// <summary>

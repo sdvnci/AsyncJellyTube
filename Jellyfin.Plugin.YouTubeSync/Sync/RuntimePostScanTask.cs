@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Xml;
 using Jellyfin.Data.Enums;
+using Jellyfin.Plugin.YouTubeSync.Services;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
@@ -57,33 +58,56 @@ public class RuntimePostScanTask : ILibraryPostScanTask
     /// <inheritdoc />
     public async Task Run(IProgress<double> progress, CancellationToken cancellationToken)
     {
-        var basePath = Plugin.Instance?.Configuration.LibraryBasePath;
-        if (string.IsNullOrWhiteSpace(basePath) || !Directory.Exists(basePath))
+        var config = Plugin.Instance?.Configuration;
+        if (config is null)
         {
             return;
         }
 
-        // Normalise so the lookup matches the path Jellyfin stored (separators, trailing slash).
-        var fullBase = Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath));
-        var root = _libraryManager.FindByPath(fullBase, isFolder: true);
-        if (root is null)
+        // Both the synced YouTube library and the flat saved-downloads library hold .strm videos with NFO details.
+        var basePaths = new List<string>();
+        foreach (var candidate in new[] { config.LibraryBasePath, DownloadService.GetDownloadsDirectory(config) })
         {
-            _logger.LogInformation("YouTubeSync folder {Path} is not a Jellyfin library folder; skipping video details.", fullBase);
+            if (string.IsNullOrWhiteSpace(candidate) || !Directory.Exists(candidate))
+            {
+                continue;
+            }
+
+            // Normalise so the lookup matches the path Jellyfin stored (separators, trailing slash).
+            var fullBase = Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidate));
+            if (!basePaths.Contains(fullBase, StringComparer.Ordinal))
+            {
+                basePaths.Add(fullBase);
+            }
+        }
+
+        if (basePaths.Count == 0)
+        {
             return;
         }
 
-        var prefix = fullBase + Path.DirectorySeparatorChar;
-        var items = _libraryManager.GetItemList(new InternalItemsQuery
+        var items = new List<BaseItem>();
+        foreach (var fullBase in basePaths)
         {
-            IncludeItemTypes = [BaseItemKind.Episode, BaseItemKind.Movie],
-            AncestorIds = [root.Id],
-            IsVirtualItem = false,
-            Recursive = true
-        })
-            .Where(item => item.Path is not null
-                && item.Path.StartsWith(prefix, StringComparison.Ordinal)
-                && item.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase))
-            .ToList();
+            var root = _libraryManager.FindByPath(fullBase, isFolder: true);
+            if (root is null)
+            {
+                _logger.LogInformation("YouTubeSync folder {Path} is not a Jellyfin library folder; skipping its video details.", fullBase);
+                continue;
+            }
+
+            var prefix = fullBase + Path.DirectorySeparatorChar;
+            items.AddRange(_libraryManager.GetItemList(new InternalItemsQuery
+            {
+                IncludeItemTypes = [BaseItemKind.Episode, BaseItemKind.Movie],
+                AncestorIds = [root.Id],
+                IsVirtualItem = false,
+                Recursive = true
+            })
+                .Where(item => item.Path is not null
+                    && item.Path.StartsWith(prefix, StringComparison.Ordinal)
+                    && item.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase)));
+        }
 
         var runtimesSet = 0;
         var streamsAdded = 0;
