@@ -272,6 +272,25 @@ public sealed class ManagedTranscodeService : IDisposable
         psi.ArgumentList.Add("200M");
         psi.ArgumentList.Add("-probesize");
         psi.ArgumentList.Add("1G");
+
+        var hardwareMode = NormalizeHardwareMode(config.ManagedTranscodeHardwareMode);
+        var useVaapiDecode = hardwareMode == ManagedTranscodeHardwareModes.Qsv;
+        if (useVaapiDecode)
+        {
+            // Decode on the Intel GPU and hand frames to QSV for encoding; software decode of 1080p
+            // was the main CPU cost of this pipeline.
+            psi.ArgumentList.Add("-init_hw_device");
+            psi.ArgumentList.Add("vaapi=va:/dev/dri/renderD128,driver=iHD");
+            psi.ArgumentList.Add("-init_hw_device");
+            psi.ArgumentList.Add("qsv=qs@va");
+            psi.ArgumentList.Add("-filter_hw_device");
+            psi.ArgumentList.Add("qs");
+            psi.ArgumentList.Add("-hwaccel");
+            psi.ArgumentList.Add("vaapi");
+            psi.ArgumentList.Add("-hwaccel_output_format");
+            psi.ArgumentList.Add("vaapi");
+        }
+
         AddInputArguments(psi, input.VideoUrl, input.VideoHeaders);
 
         if (input.HasSeparateAudio)
@@ -295,7 +314,7 @@ public sealed class ManagedTranscodeService : IDisposable
         psi.ArgumentList.Add("-max_muxing_queue_size");
         psi.ArgumentList.Add("4096");
 
-        AddVideoEncoderArguments(psi, config.ManagedTranscodeHardwareMode);
+        AddVideoEncoderArguments(psi, hardwareMode, useVaapiDecode);
 
         psi.ArgumentList.Add("-c:a");
         psi.ArgumentList.Add("aac");
@@ -349,12 +368,21 @@ public sealed class ManagedTranscodeService : IDisposable
         psi.ArgumentList.Add(url);
     }
 
-    private static void AddVideoEncoderArguments(ProcessStartInfo psi, string hardwareMode)
+    private static void AddVideoEncoderArguments(ProcessStartInfo psi, string hardwareMode, bool useVaapiDecode)
     {
         psi.ArgumentList.Add("-vf");
-        psi.ArgumentList.Add("scale='min(1920,iw)':-2:force_original_aspect_ratio=decrease,format=yuv420p");
-        psi.ArgumentList.Add("-pix_fmt");
-        psi.ArgumentList.Add("yuv420p");
+        if (useVaapiDecode)
+        {
+            // Frames arrive as VAAPI surfaces; convert to NV12 and map them onto the QSV device.
+            psi.ArgumentList.Add("scale_vaapi=format=nv12:extra_hw_frames=24,hwmap=derive_device=qsv,format=qsv");
+        }
+        else
+        {
+            psi.ArgumentList.Add("scale='min(1920,iw)':-2:force_original_aspect_ratio=decrease,format=yuv420p");
+            psi.ArgumentList.Add("-pix_fmt");
+            psi.ArgumentList.Add("yuv420p");
+        }
+
         psi.ArgumentList.Add("-g");
         psi.ArgumentList.Add("120");
         psi.ArgumentList.Add("-keyint_min");
