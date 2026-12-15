@@ -147,18 +147,76 @@ public class YtDlpService
     }
 
     /// <summary>
+    /// Returns the input URLs used to build a downloadable MP4 together with the total size YouTube reports
+    /// for those streams (filesize/filesize_approx), when available. Prefers the HTTPS AVC/AAC streams
+    /// (ready to copy straight into an MP4 container), falling back to YouTube's HLS streams (no size).
+    /// </summary>
+    public async Task<DownloadSource?> GetDownloadSourceAsync(string videoId, CancellationToken cancellationToken)
+    {
+        var url = $"https://www.youtube.com/watch?v={videoId}";
+        var node = await RunYtDlpJsonAsync(
+            new[] { "-f", GetManagedPlaybackSelector(AudioLanguage), "-j", "--no-playlist", url },
+            cancellationToken).ConfigureAwait(false);
+
+        if (node is not null)
+        {
+            var formats = node["requested_formats"] is JsonArray requested && requested.Count > 0
+                ? requested.OfType<JsonNode>().ToList()
+                : new List<JsonNode> { node };
+            var videoUrl = GetString(formats[0], "url");
+            if (!string.IsNullOrWhiteSpace(videoUrl))
+            {
+                long? estimated = 0;
+                foreach (var format in formats)
+                {
+                    var size = GetNullableLong(format, "filesize") ?? GetNullableLong(format, "filesize_approx");
+                    if (size is null or <= 0)
+                    {
+                        estimated = null;
+                        break;
+                    }
+
+                    estimated += size;
+                }
+
+                var input = formats.Count == 1
+                    ? new ManagedPlaybackInput(videoUrl, null, GetHttpHeaders(formats[0]))
+                    : new ManagedPlaybackInput(videoUrl, GetString(formats[1], "url"), GetHttpHeaders(formats[0]), GetHttpHeaders(formats[1]));
+
+                _logger.LogInformation(
+                    "Resolved download source for {VideoId}: {Count} format(s), about {Size} bytes",
+                    videoId,
+                    formats.Count,
+                    estimated);
+                return new DownloadSource(input, estimated);
+            }
+        }
+
+        var hls = await GetManagedPlaybackInputFromHlsAsync(videoId, cancellationToken).ConfigureAwait(false);
+        return hls is null ? null : new DownloadSource(hls, null);
+    }
+
+    private static long? GetNullableLong(JsonNode? node, string key)
+    {
+        try
+        {
+            var value = node?[key]?.GetValue<double>();
+            return value is > 0 ? (long)Math.Round(value.Value) : null;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or FormatException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Returns the input URLs used to build a downloadable MP4: the HTTPS AVC/AAC streams when available
     /// (ready to copy straight into an MP4 container), falling back to YouTube's HLS streams.
     /// </summary>
     public async Task<ManagedPlaybackInput?> GetDownloadInputAsync(string videoId, CancellationToken cancellationToken)
     {
-        var https = await GetManagedPlaybackInputFromHttpsAsync(videoId, cancellationToken).ConfigureAwait(false);
-        if (https is not null)
-        {
-            return https;
-        }
-
-        return await GetManagedPlaybackInputFromHlsAsync(videoId, cancellationToken).ConfigureAwait(false);
+        var source = await GetDownloadSourceAsync(videoId, cancellationToken).ConfigureAwait(false);
+        return source?.Input;
     }
 
     private async Task<ManagedPlaybackInput?> GetManagedPlaybackInputFromHlsAsync(string videoId, CancellationToken cancellationToken)

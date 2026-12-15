@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -9,26 +10,69 @@ using Jellyfin.Plugin.YouTubeSync.Configuration;
 using Jellyfin.Plugin.YouTubeSync.Metadata;
 using Jellyfin.Plugin.YouTubeSync.Playback;
 using Jellyfin.Plugin.YouTubeSync.Sync;
+using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Library;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.YouTubeSync.Services;
 
-/// <summary>
-/// Handles the Download button: registers a video as a flat entry in the saved-downloads library
-/// (.strm + .nfo + poster directly in the folder; the video file itself is fetched by the browser)
-/// and builds the ffmpeg command that remuxes the video into a single downloadable MP4.
-/// </summary>
-public sealed class DownloadService
+/// <summary>The state of a prepared download (the single-file MP4 the browser fetches).</summary>
+public sealed class DownloadJob
 {
+    /// <summary>Gets the YouTube video ID.</summary>
+    public string VideoId { get; init; } = string.Empty;
+
+    /// <summary>Gets or sets the video title (used for the download's filename).</summary>
+    public string Title { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the state: queued, preparing, ready or failed.</summary>
+    public string State { get; set; } = "queued";
+
+    /// <summary>Gets or sets the path of the finished MP4.</summary>
+    public string FinalPath { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the path of the MP4 being written.</summary>
+    public string TempPath { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the size YouTube reports for the streams being copied, when known.</summary>
+    public long? EstimatedBytes { get; set; }
+
+    /// <summary>Gets or sets the failure reason.</summary>
+    public string Error { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the time the job started.</summary>
+    public DateTime StartedUtc { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>
+/// Handles downloads for YouTube videos. Whenever a video is requested for download the plugin:
+/// 1. registers it as a flat entry in the saved-downloads library (.strm + .nfo + poster directly in the folder),
+/// 2. prepares a single-file MP4 in Jellyfin's cache (ffmpeg -c copy, no re-encode) so the browser can be given an
+///    exact Content-Length (and Range support) instead of an open-ended chunked stream, and
+/// 3. serves that file as an attachment.
+/// </summary>
+public sealed class DownloadService : IDisposable
+{
+    private static readonly TimeSpan CacheMaxAge = TimeSpan.FromDays(7);
+
     private readonly ILibraryManager _libraryManager;
+    private readonly YtDlpService _ytDlpService;
     private readonly ILogger<DownloadService> _logger;
+    private readonly string _cacheDirectory;
+    private readonly ConcurrentDictionary<string, DownloadJob> _jobs = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _prepareGate = new(2, 2);
 
     /// <summary>Initializes a new instance of the <see cref="DownloadService"/> class.</summary>
-    public DownloadService(ILibraryManager libraryManager, ILogger<DownloadService> logger)
+    public DownloadService(
+        ILibraryManager libraryManager,
+        YtDlpService ytDlpService,
+        IApplicationPaths applicationPaths,
+        ILogger<DownloadService> logger)
     {
         _libraryManager = libraryManager;
+        _ytDlpService = ytDlpService;
         _logger = logger;
+        _cacheDirectory = Path.Combine(applicationPaths.CachePath, "youtubesync-downloads");
     }
 
     /// <summary>Returns the directory holding saved downloads, or an empty string when it cannot be derived.</summary>
@@ -46,7 +90,7 @@ public sealed class DownloadService
 
     /// <summary>
     /// Writes (or updates) the flat library entry for a video: <c>Title [id].strm</c>, <c>.nfo</c> and
-    /// <c>-poster.jpg</c> in the downloads folder. The .strm points at the same resolve endpoint as the
+    /// <c>-poster.*</c> in the downloads folder. The .strm points at the same resolve endpoint as the
     /// YouTube library, so playback on the downloads page uses the normal pipeline.
     /// </summary>
     public async Task<bool> RegisterSavedVideoAsync(VideoMetadata metadata, CancellationToken cancellationToken)
@@ -109,16 +153,276 @@ public sealed class DownloadService
     }
 
     /// <summary>
-    /// Creates the ffmpeg process that copies the resolved video and audio streams into one fragmented
-    /// MP4 written to stdout (no re-encoding).
+    /// Returns the current state of a download, starting the MP4 preparation when it isn't cached yet.
     /// </summary>
-    public Process CreateDownloadProcess(ManagedPlaybackInput input)
+    public DownloadJob GetOrStart(string videoId, string title)
+    {
+        var job = _jobs.GetOrAdd(videoId, CreateJob);
+        if (!string.IsNullOrWhiteSpace(title))
+        {
+            job.Title = title;
+        }
+
+        lock (job)
+        {
+            if (File.Exists(job.FinalPath))
+            {
+                job.State = "ready";
+                job.Error = string.Empty;
+                return job;
+            }
+
+            if (job.State == "ready" || job.State == "failed")
+            {
+                job.State = "queued";
+            }
+
+            if (job.State == "queued")
+            {
+                job.State = "preparing";
+                job.Error = string.Empty;
+                job.EstimatedBytes = null;
+                job.StartedUtc = DateTime.UtcNow;
+                _ = Task.Run(() => PrepareAsync(job));
+            }
+
+            return job;
+        }
+    }
+
+    /// <summary>Returns a snapshot of a download job, or a ready one when the cached file exists.</summary>
+    public DownloadJob? GetSnapshot(string videoId)
+    {
+        if (_jobs.TryGetValue(videoId, out var job))
+        {
+            return job;
+        }
+
+        var candidate = Path.Combine(_cacheDirectory, videoId + ".mp4");
+        if (File.Exists(candidate))
+        {
+            return new DownloadJob
+            {
+                VideoId = videoId,
+                Title = TryGetSavedTitle(videoId) ?? string.Empty,
+                State = "ready",
+                FinalPath = candidate,
+                TempPath = candidate + ".part",
+                StartedUtc = DateTime.UtcNow
+            };
+        }
+
+        return null;
+    }
+
+    /// <summary>Recovers a cached download's title from its sidecar file or its downloads-library entry.</summary>
+    private string? TryGetSavedTitle(string videoId)
+    {
+        try
+        {
+            var sidecar = Path.Combine(_cacheDirectory, videoId + ".title");
+            if (File.Exists(sidecar))
+            {
+                var saved = File.ReadAllText(sidecar).Trim();
+                if (!string.IsNullOrWhiteSpace(saved))
+                {
+                    return saved;
+                }
+            }
+
+            var config = Plugin.Instance?.Configuration;
+            if (config is not null)
+            {
+                var directory = GetDownloadsDirectory(config);
+                if (!string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory))
+                {
+                    var match = Directory.EnumerateFiles(directory, "*.strm")
+                        .FirstOrDefault(f => Path.GetFileName(f).EndsWith($"[{videoId}].strm", StringComparison.OrdinalIgnoreCase));
+                    if (match is not null)
+                    {
+                        var name = Path.GetFileNameWithoutExtension(match);
+                        var bracket = name.LastIndexOf(" [", StringComparison.Ordinal);
+                        if (bracket > 0)
+                        {
+                            return name[..bracket].Trim();
+                        }
+                    }
+                }
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+
+        return null;
+    }
+
+    /// <summary>Returns whether a flat library entry for the video already exists in the downloads folder.</summary>
+    public bool IsRegistered(string videoId)
+    {
+        var config = Plugin.Instance?.Configuration;
+        if (config is null)
+        {
+            return false;
+        }
+
+        var directory = GetDownloadsDirectory(config);
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+        {
+            return false;
+        }
+
+        try
+        {
+            return Directory.EnumerateFiles(directory, "*.strm")
+                .Any(f => f.Contains($"[{videoId}]", StringComparison.OrdinalIgnoreCase));
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Returns the path of the prepared MP4 when it exists.</summary>
+    public string? GetReadyFile(string videoId)
+    {
+        var job = GetSnapshot(videoId);
+        return job is not null && File.Exists(job.FinalPath) ? job.FinalPath : null;
+    }
+
+    /// <summary>Returns the number of bytes written so far for a job, when a partial/finished file exists.</summary>
+    public long GetProgressBytes(DownloadJob job)
+    {
+        try
+        {
+            if (File.Exists(job.FinalPath))
+            {
+                return new FileInfo(job.FinalPath).Length;
+            }
+
+            if (File.Exists(job.TempPath))
+            {
+                return new FileInfo(job.TempPath).Length;
+            }
+        }
+        catch (IOException)
+        {
+        }
+
+        return 0;
+    }
+
+    private DownloadJob CreateJob(string videoId)
+    {
+        var finalPath = Path.Combine(_cacheDirectory, videoId + ".mp4");
+        return new DownloadJob
+        {
+            VideoId = videoId,
+            FinalPath = finalPath,
+            TempPath = finalPath + ".part"
+        };
+    }
+
+    private async Task PrepareAsync(DownloadJob job)
+    {
+        await _prepareGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var source = await _ytDlpService.GetDownloadSourceAsync(job.VideoId, CancellationToken.None).ConfigureAwait(false);
+            if (source is null)
+            {
+                job.State = "failed";
+                job.Error = "No downloadable format available for this video.";
+                _logger.LogWarning("Download preparation failed for {VideoId}: no input URLs.", job.VideoId);
+                return;
+            }
+
+            job.EstimatedBytes = source.EstimatedBytes;
+            Directory.CreateDirectory(_cacheDirectory);
+            TryDelete(job.TempPath);
+            TryDelete(job.FinalPath);
+
+            var process = CreatePrepareProcess(source.Input, job.TempPath);
+            var stderr = new StringBuilder();
+            process.ErrorDataReceived += (_, e) =>
+            {
+                if (!string.IsNullOrEmpty(e.Data) && stderr.Length < 4000)
+                {
+                    stderr.AppendLine(e.Data);
+                }
+            };
+
+            try
+            {
+                process.Start();
+                process.BeginErrorReadLine();
+                await process.WaitForExitAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                job.State = "failed";
+                job.Error = ex.Message;
+                _logger.LogWarning(ex, "Failed to run ffmpeg for download {VideoId}", job.VideoId);
+                process.Dispose();
+                return;
+            }
+
+            var tempInfo = new FileInfo(job.TempPath);
+            if (process.ExitCode != 0 || !tempInfo.Exists || tempInfo.Length == 0)
+            {
+                job.State = "failed";
+                job.Error = $"ffmpeg exited with code {process.ExitCode}.";
+                _logger.LogWarning(
+                    "Download preparation for {VideoId} failed (ffmpeg code {Code}): {Error}",
+                    job.VideoId,
+                    process.ExitCode,
+                    stderr.ToString().Trim());
+                TryDelete(job.TempPath);
+                process.Dispose();
+                return;
+            }
+
+            File.Move(job.TempPath, job.FinalPath, overwrite: true);
+            if (!string.IsNullOrWhiteSpace(job.Title))
+            {
+                try
+                {
+                    await File.WriteAllTextAsync(Path.Combine(_cacheDirectory, job.VideoId + ".title"), job.Title).ConfigureAwait(false);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+
+            job.State = "ready";
+            _logger.LogInformation("Prepared download for {VideoId}: {Bytes} bytes", job.VideoId, tempInfo.Length);
+            process.Dispose();
+            CleanupOldFiles();
+        }
+        catch (Exception ex)
+        {
+            job.State = "failed";
+            job.Error = ex.Message;
+            _logger.LogWarning(ex, "Download preparation for {VideoId} failed", job.VideoId);
+        }
+        finally
+        {
+            _prepareGate.Release();
+        }
+    }
+
+    private Process CreatePrepareProcess(ManagedPlaybackInput input, string outputPath)
     {
         var config = Plugin.Instance?.Configuration;
         var psi = new ProcessStartInfo
         {
             FileName = string.IsNullOrWhiteSpace(config?.FfmpegPath) ? "ffmpeg" : config.FfmpegPath,
-            RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
             CreateNoWindow = true
@@ -149,8 +453,7 @@ public sealed class DownloadService
         foreach (var arg in new[]
         {
             "-sn", "-dn", "-c", "copy", "-max_muxing_queue_size", "4096",
-            "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
-            "-f", "mp4", "pipe:1"
+            "-f", "mp4", outputPath
         })
         {
             psi.ArgumentList.Add(arg);
@@ -183,6 +486,55 @@ public sealed class DownloadService
         psi.ArgumentList.Add(url);
     }
 
+    private void CleanupOldFiles()
+    {
+        try
+        {
+            if (!Directory.Exists(_cacheDirectory))
+            {
+                return;
+            }
+
+            var cutoff = DateTime.UtcNow - CacheMaxAge;
+            foreach (var file in Directory.EnumerateFiles(_cacheDirectory))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(file) < cutoff)
+                    {
+                        File.Delete(file);
+                    }
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
     private static async Task<bool> WriteTextIfChangedAsync(string filePath, string content, CancellationToken cancellationToken)
     {
         if (File.Exists(filePath))
@@ -196,5 +548,11 @@ public sealed class DownloadService
 
         await File.WriteAllTextAsync(filePath, content, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
         return true;
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        _prepareGate.Dispose();
     }
 }

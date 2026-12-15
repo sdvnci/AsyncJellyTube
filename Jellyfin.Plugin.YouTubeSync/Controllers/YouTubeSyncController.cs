@@ -206,22 +206,100 @@ public class YouTubeSyncController : ControllerBase
     }
 
     /// <summary>
-    /// Streams a video as a single downloadable MP4 attachment (video and audio remuxed, no re-encode)
-    /// and registers it as a flat entry in the saved-downloads library. Used by the Download button
-    /// on the YouTube video wall; accepts the user's token in the Authorization header or a signed
-    /// short-lived URL from <see cref="GetDownloadLink"/> (browsers cannot send headers on a plain download).
+    /// Starts (or returns) the preparation of a downloadable MP4 for a video and registers it as a flat entry
+    /// in the saved-downloads library. Returns the job state for the client's progress display.
     /// </summary>
     /// <param name="videoId">The YouTube video ID.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>An empty result once the stream is written; errors are returned before streaming starts.</returns>
-    [HttpGet("download/{videoId}")]
+    /// <returns>The download job snapshot.</returns>
+    [HttpGet("download-start/{videoId}")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> StartDownload(string videoId, CancellationToken cancellationToken)
+    {
+        if (!IsValidVideoId(videoId))
+        {
+            return BadRequest("Invalid video ID.");
+        }
+
+        _logger.LogInformation("Download start request for video {VideoId}", videoId);
+
+        var existing = _downloadService.GetSnapshot(videoId);
+        if (existing is null || existing.State != "ready" || _downloadService.GetReadyFile(videoId) is null || !_downloadService.IsRegistered(videoId))
+        {
+            VideoMetadata? metadata = null;
+            try
+            {
+                metadata = await _ytDlpService.GetVideoMetadataAsync(videoId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not fetch metadata for download {VideoId}", videoId);
+            }
+
+            metadata ??= new VideoMetadata { VideoId = videoId, Title = videoId };
+            if (string.IsNullOrWhiteSpace(metadata.Title))
+            {
+                metadata.Title = videoId;
+            }
+
+            await _downloadService.RegisterSavedVideoAsync(metadata, cancellationToken).ConfigureAwait(false);
+            existing = _downloadService.GetOrStart(videoId, metadata.Title);
+        }
+
+        if (string.IsNullOrWhiteSpace(existing.Title))
+        {
+            existing.Title = videoId;
+        }
+
+        return Ok(ToSnapshot(existing));
+    }
+
+    /// <summary>Returns the current state of a download job for progress polling.</summary>
+    /// <param name="videoId">The YouTube video ID.</param>
+    /// <returns>The download job snapshot.</returns>
+    [HttpGet("download-status/{videoId}")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult GetDownloadStatus(string videoId)
+    {
+        if (!IsValidVideoId(videoId))
+        {
+            return BadRequest("Invalid video ID.");
+        }
+
+        var job = _downloadService.GetSnapshot(videoId);
+        if (job is null)
+        {
+            return NotFound();
+        }
+
+        if (string.IsNullOrWhiteSpace(job.Title))
+        {
+            job.Title = videoId;
+        }
+
+        return Ok(ToSnapshot(job));
+    }
+
+    /// <summary>
+    /// Serves a prepared download as a single MP4 attachment. Supports Range requests and an exact
+    /// Content-Length (the file is complete before this is called), so the browser shows the real total size.
+    /// Accepts the user's token in the Authorization header or a signed short-lived URL from
+    /// <see cref="GetDownloadLink"/>.
+    /// </summary>
+    /// <param name="videoId">The YouTube video ID.</param>
+    /// <returns>The MP4 file, or 404 when it is not prepared.</returns>
+    [HttpGet("download-file/{videoId}")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
-    public async Task<IActionResult> DownloadVideo(string videoId, CancellationToken cancellationToken)
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public IActionResult GetDownloadFile(string videoId)
     {
-        if (string.IsNullOrWhiteSpace(videoId) || videoId.Length > 32 || !videoId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+        if (!IsValidVideoId(videoId))
         {
             return BadRequest("Invalid video ID.");
         }
@@ -231,136 +309,60 @@ public class YouTubeSyncController : ControllerBase
             return Unauthorized();
         }
 
-        _logger.LogInformation("Download request for video {VideoId}", videoId);
-
-        VideoMetadata? metadata = null;
-        try
+        var filePath = _downloadService.GetReadyFile(videoId);
+        if (filePath is null)
         {
-            metadata = await _ytDlpService.GetVideoMetadataAsync(videoId, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Could not fetch metadata for download {VideoId}", videoId);
+            return NotFound("The download is not ready yet.");
         }
 
-        metadata ??= new VideoMetadata { VideoId = videoId, Title = videoId };
-        if (string.IsNullOrWhiteSpace(metadata.Title))
-        {
-            metadata.Title = videoId;
-        }
-
-        await _downloadService.RegisterSavedVideoAsync(metadata, cancellationToken).ConfigureAwait(false);
-
-        var input = await _ytDlpService.GetDownloadInputAsync(videoId, cancellationToken).ConfigureAwait(false);
-        if (input is null)
-        {
-            _logger.LogWarning("Download unavailable for {VideoId}: no yt-dlp input URLs.", videoId);
-            return StatusCode(StatusCodes.Status503ServiceUnavailable, "No downloadable format available for this video.");
-        }
-
-        var headerValue = BuildContentDisposition(metadata.Title, videoId);
-        var process = _downloadService.CreateDownloadProcess(input);
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, HttpContext.RequestAborted);
-        var token = linkedCts.Token;
-
-        try
-        {
-            process.Start();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to start ffmpeg for download {VideoId}", videoId);
-            process.Dispose();
-            return StatusCode(StatusCodes.Status503ServiceUnavailable, "Could not start the download stream.");
-        }
-
-        var stderrTask = Task.Run(async () =>
-        {
-            try
-            {
-                string? line;
-                while ((line = await process.StandardError.ReadLineAsync(token).ConfigureAwait(false)) is not null)
-                {
-                    if (!string.IsNullOrWhiteSpace(line))
-                    {
-                        _logger.LogDebug("ffmpeg download {VideoId}: {Line}", videoId, line);
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-            }
-        });
-
-        try
-        {
-            var buffer = new byte[1 << 20];
-            var first = await process.StandardOutput.BaseStream.ReadAsync(buffer.AsMemory(0, buffer.Length), token).ConfigureAwait(false);
-            if (first == 0)
-            {
-                await stderrTask.ConfigureAwait(false);
-                _logger.LogWarning("Download stream for {VideoId} produced no data (ffmpeg exit code {ExitCode}).", videoId, process.HasExited ? process.ExitCode : -1);
-                return StatusCode(StatusCodes.Status503ServiceUnavailable, "The video stream could not be started.");
-            }
-
-            Response.StatusCode = StatusCodes.Status200OK;
-            Response.ContentType = "video/mp4";
-            Response.Headers.ContentDisposition = headerValue;
-            Response.Headers.CacheControl = "no-store";
-            Response.Headers.XContentTypeOptions = "nosniff";
-
-            await Response.Body.WriteAsync(buffer.AsMemory(0, first), token).ConfigureAwait(false);
-            var read = first;
-            while (read > 0)
-            {
-                read = await process.StandardOutput.BaseStream.ReadAsync(buffer.AsMemory(0, buffer.Length), token).ConfigureAwait(false);
-                if (read > 0)
-                {
-                    await Response.Body.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
-                }
-            }
-
-            await Response.Body.FlushAsync(token).ConfigureAwait(false);
-            _logger.LogInformation("Download of {VideoId} streamed to the client", videoId);
-        }
-        catch (OperationCanceledException)
-        {
-            _logger.LogInformation("Download of {VideoId} was cancelled by the client", videoId);
-        }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException)
-        {
-            _logger.LogWarning(ex, "Download stream for {VideoId} ended with an error", videoId);
-        }
-        finally
-        {
-            try
-            {
-                if (!process.HasExited)
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-            }
-            catch (InvalidOperationException)
-            {
-            }
-            catch (NotSupportedException)
-            {
-            }
-
-            process.Dispose();
-        }
-
-        return new EmptyResult();
+        var job = _downloadService.GetSnapshot(videoId);
+        var title = string.IsNullOrWhiteSpace(job?.Title) ? videoId : job!.Title;
+        Response.Headers.ContentDisposition = BuildContentDisposition(title, videoId);
+        Response.Headers.CacheControl = "no-store";
+        Response.Headers.XContentTypeOptions = "nosniff";
+        _logger.LogInformation("Serving prepared download for video {VideoId}", videoId);
+        return PhysicalFile(filePath, "video/mp4", enableRangeProcessing: true);
     }
 
-    private static string BuildContentDisposition(string title, string videoId)
+    private object ToSnapshot(DownloadJob job)
     {
-        var clean = new string(title.Select(c => c is < ' ' or '/' or '\\' or '"' or ':' or '*' or '?' or '<' or '>' or '|' ? '_' : c).ToArray()).Trim();
+        var title = string.IsNullOrWhiteSpace(job.Title) ? job.VideoId : job.Title;
+        return new
+        {
+            state = job.State,
+            title,
+            estimatedBytes = job.EstimatedBytes,
+            progressBytes = _downloadService.GetProgressBytes(job),
+            error = job.Error,
+            fileName = BuildDownloadFileName(title, job.VideoId)
+        };
+    }
+
+    private static bool IsValidVideoId(string videoId)
+    {
+        return !(string.IsNullOrWhiteSpace(videoId) || videoId.Length > 32 || !videoId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'));
+    }
+
+    private static string CleanTitle(string title)
+    {
+        var clean = new string((title ?? string.Empty).Select(c => c is < ' ' or '/' or '\\' or '"' or ':' or '*' or '?' or '<' or '>' or '|' ? '_' : c).ToArray()).Trim();
         if (clean.Length > 120)
         {
             clean = clean[..120].Trim();
         }
 
+        return clean;
+    }
+
+    private static string BuildDownloadFileName(string title, string videoId)
+    {
+        var clean = CleanTitle(title);
+        return $"{(string.IsNullOrEmpty(clean) ? videoId : clean)} [{videoId}].mp4";
+    }
+
+    private static string BuildContentDisposition(string title, string videoId)
+    {
+        var clean = CleanTitle(title);
         var ascii = new string(clean.Where(c => c is >= ' ' and <= '~').ToArray()).Trim();
         if (ascii.Length == 0)
         {
