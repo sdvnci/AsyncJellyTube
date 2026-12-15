@@ -51,7 +51,16 @@ public class SyncService
             return;
         }
 
-        var sources = config.Sources;
+        // New (not yet populated) sources go first: a fresh channel is all-or-nothing when YouTube's
+        // rate limit kicks in, while established channels already have their cached metadata and only
+        // need a cheap diff. OrderBy is stable, so the rest keeps the configured order.
+        var sources = config.Sources.OrderBy(s => HasExistingVideos(config, s) ? 1 : 0).ToList();
+        var emptySources = sources.Count(s => !HasExistingVideos(config, s));
+        if (emptySources > 0 && emptySources < sources.Count)
+        {
+            _logger.LogInformation("Syncing {Empty} new source(s) first, then {Rest} existing.", emptySources, sources.Count - emptySources);
+        }
+
         for (var i = 0; i < sources.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1121,6 +1130,37 @@ public class SyncService
         return (retentionCutoffUtc is DateTime cutoff && publishedUtc < cutoff)
             || (publishedFromUtc is DateTime from && publishedUtc < from)
             || (publishedUntilUtc is DateTime until && publishedUtc >= until);
+    }
+
+    /// <summary>
+    /// Returns whether this source's library folder already holds at least one synced video, i.e. it has
+    /// been synced successfully before. A missing or empty folder marks a new source.
+    /// </summary>
+    private static bool HasExistingVideos(PluginConfiguration config, SourceDefinition source)
+    {
+        if (string.IsNullOrWhiteSpace(config.LibraryBasePath) || string.IsNullOrWhiteSpace(source.Name))
+        {
+            return true;
+        }
+
+        var sourceDir = Path.Combine(config.LibraryBasePath, SyncSeasonLayout.SanitizeFileName(source.Name));
+        if (!Directory.Exists(sourceDir))
+        {
+            return false;
+        }
+
+        try
+        {
+            return Directory.EnumerateFiles(sourceDir, "*.strm", SearchOption.AllDirectories).Any();
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
     }
 
     private static int GetMaxEntryScanCount(int videoRetentionDays, int maxVideosPerSource)
