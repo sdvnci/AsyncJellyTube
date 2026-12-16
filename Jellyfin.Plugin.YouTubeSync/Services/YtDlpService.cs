@@ -802,7 +802,17 @@ public class YtDlpService
             CreateNoWindow = true
         };
 
-        var cookiesCopy = CopyCookiesFile(Plugin.Instance?.Configuration.CookiesFilePath);
+        var config = Plugin.Instance?.Configuration;
+        var ffmpegPath = string.IsNullOrWhiteSpace(config?.FfmpegPath) ? "/usr/lib/jellyfin-ffmpeg/ffmpeg" : config!.FfmpegPath;
+        if (File.Exists(ffmpegPath))
+        {
+            // Without this yt-dlp can't merge video+audio when resolving plain -J metadata and silently
+            // falls back to progressive format 18 (360p), which made most synced videos report 360p.
+            psi.ArgumentList.Add("--ffmpeg-location");
+            psi.ArgumentList.Add(ffmpegPath);
+        }
+
+        var cookiesCopy = CopyCookiesFile(config?.CookiesFilePath);
         if (cookiesCopy is not null)
         {
             psi.ArgumentList.Add("--cookies");
