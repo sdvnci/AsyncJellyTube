@@ -56,6 +56,7 @@ public sealed class DownloadService : IDisposable
     private static readonly TimeSpan CacheMaxAge = TimeSpan.FromDays(7);
 
     private readonly ILibraryManager _libraryManager;
+    private readonly ILibraryMonitor _libraryMonitor;
     private readonly YtDlpService _ytDlpService;
     private readonly ILogger<DownloadService> _logger;
     private readonly string _cacheDirectory;
@@ -65,11 +66,13 @@ public sealed class DownloadService : IDisposable
     /// <summary>Initializes a new instance of the <see cref="DownloadService"/> class.</summary>
     public DownloadService(
         ILibraryManager libraryManager,
+        ILibraryMonitor libraryMonitor,
         YtDlpService ytDlpService,
         IApplicationPaths applicationPaths,
         ILogger<DownloadService> logger)
     {
         _libraryManager = libraryManager;
+        _libraryMonitor = libraryMonitor;
         _ytDlpService = ytDlpService;
         _logger = logger;
         _cacheDirectory = Path.Combine(applicationPaths.CachePath, "youtubesync-downloads");
@@ -139,7 +142,15 @@ public sealed class DownloadService : IDisposable
 
             if (changed)
             {
-                _libraryManager.QueueLibraryScan();
+                // Only tell the library monitor about this entry; a full library scan re-probes every
+                // other library on the server and spikes the CPU for minutes.
+                _libraryMonitor.ReportFileSystemChanged(strmPath);
+                _libraryMonitor.ReportFileSystemChanged(nfoPath);
+                if (!string.IsNullOrWhiteSpace(posterPath))
+                {
+                    _libraryMonitor.ReportFileSystemChanged(posterPath);
+                }
+
                 _logger.LogInformation("Registered download {VideoId} in the downloads library as {BaseName}", metadata.VideoId, baseName);
             }
 
@@ -449,12 +460,12 @@ public sealed class DownloadService : IDisposable
                     TryDelete(poster);
                 }
 
+                _libraryMonitor.ReportFileSystemChanged(strm);
                 removedAny = true;
             }
 
             if (removedAny)
             {
-                _libraryManager.QueueLibraryScan();
                 _logger.LogInformation("Removed failed download {VideoId} from the downloads library", job.VideoId);
             }
         }
