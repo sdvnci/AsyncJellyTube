@@ -113,8 +113,10 @@ public class YouTubeSyncController : ControllerBase
             return PhysicalFile(cached, "video/mp4", enableRangeProcessing: true);
         }
 
-        _logger.LogInformation("Saved video {VideoId} has no local copy; streaming from YouTube", videoId);
-        return await ResolveStreamAsync(videoId, cancellationToken).ConfigureAwait(false);
+        // Downloaded items stay unplayable until their file actually exists; never fall back to streaming
+        // YouTube from the downloads library.
+        _logger.LogInformation("Playback refused for saved video {VideoId}: no local copy yet", videoId);
+        return NotFound($"Video '{videoId}' has not been downloaded yet.");
     }
 
     private async Task<IActionResult> ResolveStreamAsync(string videoId, CancellationToken cancellationToken)
