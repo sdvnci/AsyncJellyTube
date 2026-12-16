@@ -345,17 +345,20 @@ public class YouTubeSyncController : ControllerBase
     {
         if (!IsValidVideoId(videoId))
         {
+            _logger.LogWarning("Download file request with invalid video id {VideoId}", videoId);
             return BadRequest("Invalid video ID.");
         }
 
         if (User.Identity?.IsAuthenticated != true && !IsValidDownloadSignature(videoId, Request))
         {
+            _logger.LogWarning("Download file request unauthorized for {VideoId}; query exp={Exp}", videoId, Request.Query["exp"].ToString());
             return Unauthorized();
         }
 
         var filePath = _downloadService.GetReadyFile(videoId);
         if (filePath is null)
         {
+            _logger.LogWarning("Download file request for {VideoId} but no prepared file", videoId);
             return NotFound("The download is not ready yet.");
         }
 
