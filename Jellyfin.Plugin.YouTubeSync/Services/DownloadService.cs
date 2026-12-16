@@ -542,6 +542,20 @@ public sealed class DownloadService : IDisposable
             }
         }
 
+        if (url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        {
+            // A dead YouTube socket used to hang preparation forever; reconnect on network errors and
+            // give up on a stalled read instead of waiting indefinitely.
+            psi.ArgumentList.Add("-reconnect");
+            psi.ArgumentList.Add("1");
+            psi.ArgumentList.Add("-reconnect_streamed");
+            psi.ArgumentList.Add("1");
+            psi.ArgumentList.Add("-reconnect_delay_max");
+            psi.ArgumentList.Add("5");
+            psi.ArgumentList.Add("-rw_timeout");
+            psi.ArgumentList.Add("30000000");
+        }
+
         psi.ArgumentList.Add("-i");
         psi.ArgumentList.Add(url);
     }
